@@ -21,7 +21,9 @@ for func_dir in "$RESULTS_DIR"/*; do
     echo "Function: $func_name"
     echo "==============================="
 
-    find "$func_dir" -type f -name "*.ll" | while read -r llfile; do
+    # Skip full_mayo_gated/ (fuse_back's own output): re-running this script
+    # would otherwise fuse those again into full_mayo_gated/full_mayo_gated/gated_gated_*.
+    find "$func_dir" -type f -name "*.ll" -not -path "*/full_mayo_gated/*" | while read -r llfile; do
         echo "Processing: $llfile"
         "$FUSEBACK" "$BASE_LL" "$llfile" "$func_name"
     done

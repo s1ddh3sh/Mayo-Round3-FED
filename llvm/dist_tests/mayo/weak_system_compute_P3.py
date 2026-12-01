@@ -286,8 +286,35 @@ def _nibbles(byte_list):
     return out
 
 
+def quick_nonlinearity(session, positions, n_checks, rng):
+    """Cheap randomized GF(16)-linearity pre-check (BLR-style): for random
+    X, Y over `positions` and a random scalar c != 0, 1, compare
+        F(X ^ Y)  against  F(X) ^ F(Y)     (additivity)
+        F(c*X)    against  c * F(X)        (GF(16) homogeneity)
+    Any exactly GF(16)-linear F passes every check with 0 mismatches, so a
+    nonzero count is a proof of non-linearity -- found with 4 queries per
+    check instead of len(positions) + n_tests. Returns the largest number
+    of mismatching output nibbles seen in any single check."""
+    worst = 0
+    for _ in range(n_checks):
+        x = {p: rng.randrange(0, 16) for p in positions}
+        y = {p: rng.randrange(0, 16) for p in positions}
+        c = rng.randrange(2, 16)
+        fx = _nibbles(session.query(x))
+        fy = _nibbles(session.query(y))
+        fxy = _nibbles(session.query({p: x[p] ^ y[p] for p in positions}))
+        fcx = _nibbles(session.query({p: gf16_mul(c, x[p]) for p in positions}))
+        add_m = sum(1 for a, b, s in zip(fx, fy, fxy) if (a ^ b) != s)
+        hom_m = sum(1 for a, s in zip(fx, fcx) if gf16_mul(c, a) != s)
+        worst = max(worst, add_m, hom_m)
+        if worst:
+            break
+    return worst
+
+
 def linearity_probe(elf_path, func, secret_arg, secret_len, output_arg, output_len,
-                    call_index, positions, n_tests, seed, label):
+                    call_index, positions, n_tests, seed, label,
+                    quick_checks=0, quick_decides_at=None):
     """GF(16)-linearity test via the standard basis.
 
     Any GF(16)-linear F has the form F(X) = A*X. Restricting X to the
@@ -302,9 +329,24 @@ def linearity_probe(elf_path, func, secret_arg, secret_len, output_arg, output_l
 
     One ProbeSession (one boot + one run up to the target call) is reused
     for all len(positions) + n_tests trials.
+
+    With quick_checks > 0, quick_nonlinearity() runs first; if it already
+    finds >= quick_decides_at mismatching nibbles, F is provably non-linear
+    and that count is returned as the residual without the full basis
+    sweep (the verdict cannot change: a non-linear F never "collapses").
     """
     session = open_probe_session(elf_path, func, secret_arg, secret_len,
                                   output_arg, output_len, call_index)
+
+    if quick_checks > 0 and quick_decides_at is not None:
+        q = quick_nonlinearity(session, positions, quick_checks, random.Random(seed ^ 0x5EED))
+        n_out = 2 * session.output_len
+        print(f"[i] {label}: quick pre-check ({quick_checks} randomized additivity/homogeneity "
+              f"check(s)) -> {q}/{n_out} nibbles break linearity")
+        if q >= quick_decides_at:
+            print(f"[i] {label}: provably non-linear (>= {quick_decides_at}); full basis sweep skipped")
+            return {"n_nibbles": n_out, "n_tests": 0, "failing_tests": 0,
+                    "nonzero_residual": q, "method": "quick"}
 
     rng = random.Random(seed)
     cols = {}
@@ -332,7 +374,7 @@ def linearity_probe(elf_path, func, secret_arg, secret_len, output_arg, output_l
         f"{n} output nibbles -> {nonzero} mismatching nibbles, {failing_tests}/{n_tests} tests failed"
     )
     return {"n_nibbles": n, "n_tests": n_tests,
-            "failing_tests": failing_tests, "nonzero_residual": nonzero}
+            "failing_tests": failing_tests, "nonzero_residual": nonzero, "method": "basis"}
 
 
 def main():
@@ -379,6 +421,15 @@ def main():
         help="maximum absolute nonzero-residual count still counted as "
              "'collapsed' for the faulty probe (0 is the clean expectation; "
              "a small allowance guards against incidental coincidences).",
+    )
+    ap.add_argument(
+        "--quick-checks", type=int, default=4,
+        help="randomized additivity/homogeneity checks run before the full "
+             "basis sweep (4 queries each). A check that breaks linearity "
+             "decides the probe at once (correct: >= --min-nonzero "
+             "mismatches -> healthy; faulty: > --max-nonzero-faulty -> not "
+             "collapsed). An exactly linear F always passes, so a real "
+             "collapse still gets the full sweep. 0 = always do the full sweep.",
     )
     ap.add_argument("--report", default=None)
     args = ap.parse_args()
@@ -428,12 +479,14 @@ def main():
         results["correct"].append(
             linearity_probe(args.correct_elf, args.func, secret_arg, secret_len,
                             output_arg, output_len, args.call_index, positions,
-                            args.n_tests, args.seed, "correct")
+                            args.n_tests, args.seed, "correct",
+                            args.quick_checks, args.min_nonzero)
         )
         results["faulty"].append(
             linearity_probe(args.faulty_elf, args.func, secret_arg, secret_len,
                             output_arg, output_len, args.call_index, positions,
-                            args.n_tests, args.seed, "faulty ")
+                            args.n_tests, args.seed, "faulty ",
+                            args.quick_checks, args.max_nonzero_faulty + 1)
         )
     except EmulationError as e:
         print(f"[!] emulation failed: {e}", file=sys.stderr)
