@@ -4,18 +4,23 @@ correction_mayo.py (paired sweep over secret s, multiple public backgrounds p)
 
 Correction-fault query:
 
-    y1 = f_correct(s, p),  y2 = f_faulty(s, p)
+    y1 = f_correct(s, p),  y2 = f_faulty(s, p),  Delta(s) = y1 xor y2
 
-    exists alpha, s  such that  for all r, p:  y1 = y2 xor alpha
+    exists s1, s2, alpha1, alpha2  such that  for all r, p:
+        Delta(s1) = alpha1  and  Delta(s2) = alpha2  and
+        alpha1 != 0  and  alpha2 != 0  and  alpha1 != alpha2
 
-i.e. there is a secret value s for which the divergence Delta_p(s) =
-y1 xor y2 is one constant alpha across EVERY background (p, r). Each
---dist-dir holds one single-background secret sweep (correct_sv*.json /
+i.e. the fault's divergence Delta(s) is a NONZERO constant across EVERY
+background (p, r) for two secret values, but the constant DIFFERS between
+them -- so the constant itself depends on (and leaks) the secret. This
+strengthens the older single-secret query ("exists one s, alpha != 0:
+constant Delta"), which never tied alpha to the secret. Each --dist-dir
+holds one single-background secret sweep (correct_sv*.json /
 faulty_sv*.json) collected with one public seed p and one ephemeral draw r
 (the grid of every seed x every draw; just the seeds without an eph input).
-For each output position, every secret value s present in all dirs is
-checked: if Delta_p(s) is identical for all p, (s, alpha) is a witness.
-alpha = 0 is excluded (y1 == y2: position unaffected by the fault).
+alpha = 0 is excluded (y1 == y2: position unaffected by the fault -- the
+ineffective test's territory, not a correction). See
+dist_tests/common/correction.py.
 
 Pass at least 2 --dist-dir values; with one, "for all p" is vacuous.
 
@@ -33,7 +38,12 @@ import os
 import re
 import struct
 
+import sys
+
 import numpy as np
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+from dist_tests.common.correction import analyse  # noqa: E402
 
 
 def decode_words(values, word_size):
@@ -131,24 +141,39 @@ def main():
             f"position loop to {safe_len}."
         )
 
-    for pos in range(safe_len):
-        witnesses = []   # (s, alpha): Delta_p(s) == alpha for every p
-        for sv in secret_values:
-            alpha = int(sweeps[0][sv][pos])
-            # alpha != 0: alpha == 0 means y1 == y2 (position unaffected
-            # by the fault), which is a false positive, not a correction.
-            if alpha != 0 and all(int(w[sv][pos]) == alpha for w in sweeps):
-                witnesses.append((sv, alpha))
+    # deltas[b, s, pos] = Delta of secret_values[s] on background b at pos.
+    deltas = np.stack([np.stack([sweeps[b][sv][:safe_len] for sv in secret_values])
+                       for b in range(len(sweeps))])          # (B, S, P)
+    n_pairs, leak, alpha, valid = analyse(deltas)
+    S = len(secret_values)
+    total = S * (S - 1) // 2
 
-        if args.verbose or witnesses:
-            print("=" * 75)
-            print(f"pos {pos}: {len(witnesses)}/{len(secret_values)} secret "
-                  f"values with y1 = y2 xor alpha (alpha != 0) for all {len(sweeps)} (p, r)")
-            for sv, alpha in witnesses[:10]:
-                print(f"    s={sv}, alpha={alpha}")
-            if len(witnesses) > 10:
-                print(f"    ... and {len(witnesses) - 10} more")
-            print("=" * 75)
+    for pos in range(safe_len):
+        if not (args.verbose or leak[pos]):
+            continue
+        print("=" * 75)
+        # "pos N: X/Y pairs disagree" is parsed by generic_tests_plot.py
+        # (X > 0 anywhere in the file == detection).
+        print(f"pos {pos}: {int(n_pairs[pos])}/{total} pairs disagree "
+              f"(constant nonzero alpha, alpha1 != alpha2)")
+        if leak[pos]:
+            wit = [(secret_values[i], int(alpha[i, pos]))
+                   for i in range(S) if valid[i, pos]]
+            shown = 0
+            for a_i in range(len(wit)):
+                for b_i in range(a_i + 1, len(wit)):
+                    s1, a1 = wit[a_i]
+                    s2, a2 = wit[b_i]
+                    if a1 != a2:
+                        print(f"    s1={s1} (alpha1={a1}) vs s2={s2} (alpha2={a2})")
+                        shown += 1
+                        if shown >= 10:
+                            break
+                if shown >= 10:
+                    break
+            if n_pairs[pos] > shown:
+                print(f"    ... and {int(n_pairs[pos]) - shown} more")
+        print("=" * 75)
 
 
 if __name__ == "__main__":
